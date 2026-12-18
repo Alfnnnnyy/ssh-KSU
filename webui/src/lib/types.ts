@@ -25,7 +25,13 @@ export interface ModuleStatus {
   hostkeyFp: string;
   adbRunning: boolean;
   adbPort: number;
+  wsproxyRunning: boolean;
   version: string;
+}
+
+export interface WsproxyInfo {
+  port: number;
+  token: string;
 }
 
 export interface CheckResult {

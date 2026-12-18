@@ -32,9 +32,35 @@ export interface RemoteSession {
   client: AdbScrcpyClient<AdbScrcpyOptions3_1<boolean>>;
   decoder: WebCodecsVideoDecoder;
   rendererElement: HTMLCanvasElement;
+  videoSize: () => { width: number; height: number };
   disconnect: () => void;
   sendTouch: (action: 'down' | 'move' | 'up', x: number, y: number) => Promise<void>;
   sendKey: (key: 'back' | 'home' | 'power' | 'recents') => Promise<void>;
+}
+
+export function mapClientPointToVideo(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  videoWidth: number,
+  videoHeight: number
+): { x: number; y: number } | null {
+  if (rect.width <= 0 || rect.height <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+    return null;
+  }
+  const scale = Math.min(rect.width / videoWidth, rect.height / videoHeight);
+  const paintedWidth = videoWidth * scale;
+  const paintedHeight = videoHeight * scale;
+  const offsetX = (rect.width - paintedWidth) / 2;
+  const offsetY = (rect.height - paintedHeight) / 2;
+
+  const relX = Math.min(Math.max(clientX - rect.left - offsetX, 0), paintedWidth);
+  const relY = Math.min(Math.max(clientY - rect.top - offsetY, 0), paintedHeight);
+
+  return {
+    x: (relX / paintedWidth) * videoWidth,
+    y: (relY / paintedHeight) * videoHeight,
+  };
 }
 
 function createAdbConnectionFromWs(ws: WebSocket) {
@@ -82,119 +108,152 @@ function createAdbConnectionFromWs(ws: WebSocket) {
 
 export async function connectRemoteScreen(
   targetAddress: string,
-  onStatus: (msg: string) => void
+  wsproxy: { port: number; token: string },
+  onStatus: (msg: string) => void,
+  onVideoSize?: (width: number, height: number) => void,
+  onDisconnected?: () => void
 ): Promise<RemoteSession> {
   const target = targetAddress.includes(':') ? targetAddress : `${targetAddress}:5555`;
   onStatus(`Menghubungkan ke ${target}...`);
 
-  const wsUrl = `ws://127.0.0.1:2246/adb?target=${target}`;
+  const wsUrl = `ws://127.0.0.1:${wsproxy.port}/adb?target=${encodeURIComponent(target)}&token=${encodeURIComponent(wsproxy.token)}`;
   const ws = new WebSocket(wsUrl);
 
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  ws.onopen = () => resolve();
-  ws.onerror = () => reject(new Error(`Gagal membuka koneksi ke ${target} (periksa apakah Wireless ADB menyala).`));
-  await promise;
-  onStatus('Koneksi terbuka. Mengautentikasi ADB...');
-  const credentialStore = new AdbWebCredentialStore('RemoteSH');
-  const connection = createAdbConnectionFromWs(ws);
+  let adb: Adb | null = null;
+  let client: AdbScrcpyClient<AdbScrcpyOptions3_1<boolean>> | null = null;
+  let decoder: WebCodecsVideoDecoder | null = null;
+  let closed = false;
 
-  const transport = await AdbDaemonTransport.authenticate({
-    serial: target,
-    connection,
-    credentialStore,
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      decoder?.dispose();
+    } catch {}
+    try {
+      void client?.close();
+    } catch {}
+    try {
+      void adb?.close();
+    } catch {}
+    try {
+      ws.close();
+    } catch {}
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve();
+    ws.onerror = () => reject(new Error(`Gagal membuka koneksi ke ${target} (periksa apakah Wireless ADB menyala).`));
   });
 
-  const adb = new Adb(transport);
-  onStatus('ADB terhubung. Menyiapkan scrcpy-server...');
-
-  // Fetch pre-bundled scrcpy-server binary
-  const serverRes = await fetch('./scrcpy-server');
-  if (!serverRes.ok) {
-    throw new Error('File scrcpy-server tidak ditemukan di webroot.');
-  }
-  const serverBytes = await serverRes.arrayBuffer();
-
-  const sync = await adb.sync();
   try {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new Uint8Array(serverBytes));
-        controller.close();
-      },
+    onStatus('Koneksi terbuka. Mengautentikasi ADB...');
+    const credentialStore = new AdbWebCredentialStore('RemoteSH');
+    const connection = createAdbConnectionFromWs(ws);
+
+    const transport = await AdbDaemonTransport.authenticate({
+      serial: target,
+      connection,
+      credentialStore,
     });
-    await sync.write({
-      filename: '/data/local/tmp/scrcpy-server.jar',
-      file: stream,
+
+    adb = new Adb(transport);
+    onStatus('ADB terhubung. Menyiapkan scrcpy-server...');
+
+    // Fetch pre-bundled scrcpy-server binary
+    const serverRes = await fetch('./scrcpy-server');
+    if (!serverRes.ok) {
+      throw new Error('File scrcpy-server tidak ditemukan di webroot.');
+    }
+    const serverBytes = await serverRes.arrayBuffer();
+
+    const sync = await adb.sync();
+    try {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(serverBytes));
+          controller.close();
+        },
+      });
+      await sync.write({
+        filename: '/data/local/tmp/scrcpy-server.jar',
+        file: stream,
+      });
+    } finally {
+      await sync.dispose();
+    }
+
+    onStatus('Menjalankan scrcpy di perangkat target...');
+    const options = new AdbScrcpyOptions3_1({
+      tunnelForward: true,
+      maxSize: 1280,
+      videoBitRate: 4_000_000,
+      maxFps: 60,
+      audio: false,
     });
-  } finally {
-    await sync.dispose();
-  }
 
-  onStatus('Menjalankan scrcpy di perangkat target...');
-  const options = new AdbScrcpyOptions3_1({
-    tunnelForward: true,
-    maxSize: 1280,
-    videoBitRate: 4_000_000,
-    maxFps: 60,
-    audio: false,
-  });
+    client = await AdbScrcpyClient.start(
+      adb,
+      '/data/local/tmp/scrcpy-server.jar',
+      options
+    );
 
-  const client = await AdbScrcpyClient.start(
-    adb,
-    '/data/local/tmp/scrcpy-server.jar',
-    options
-  );
+    if (!client.videoStream) {
+      throw new Error('Perangkat tidak mengirim video stream.');
+    }
 
-  if (!client.videoStream) {
-    throw new Error('Perangkat tidak mengirim video stream.');
-  }
+    const { metadata, stream: videoStream } = await client.videoStream;
+    onStatus(`Menerima video (${metadata.codec})...`);
 
-  const { metadata, stream: videoStream } = await client.videoStream;
-  onStatus(`Menerima video (${metadata.codec})...`);
+    let canvas: HTMLCanvasElement;
+    let renderer: WebGLVideoFrameRenderer | BitmapVideoFrameRenderer;
 
-  let canvas: HTMLCanvasElement;
-  let renderer: WebGLVideoFrameRenderer | BitmapVideoFrameRenderer;
+    if (WebGLVideoFrameRenderer.isSupported) {
+      const r = new WebGLVideoFrameRenderer();
+      renderer = r;
+      canvas = r.canvas as HTMLCanvasElement;
+    } else {
+      const r = new BitmapVideoFrameRenderer();
+      renderer = r;
+      canvas = r.canvas as HTMLCanvasElement;
+    }
 
-  if (WebGLVideoFrameRenderer.isSupported) {
-    const r = new WebGLVideoFrameRenderer();
-    renderer = r;
-    canvas = r.canvas as HTMLCanvasElement;
-  } else {
-    const r = new BitmapVideoFrameRenderer();
-    renderer = r;
-    canvas = r.canvas as HTMLCanvasElement;
-  }
+    decoder = new WebCodecsVideoDecoder({
+      codec: metadata.codec,
+      renderer,
+    });
 
-  const decoder = new WebCodecsVideoDecoder({
-    codec: metadata.codec,
-    renderer,
-  });
+    void videoStream.pipeTo(decoder.writable).catch(() => {});
 
-  void videoStream.pipeTo(decoder.writable).catch(() => {});
+    let screenWidth = 1080;
+    let screenHeight = 2400;
 
-  let screenWidth = 1080;
-  let screenHeight = 2400;
+    decoder.sizeChanged(({ width, height }) => {
+      screenWidth = width;
+      screenHeight = height;
+      canvas.width = width;
+      canvas.height = height;
+      onVideoSize?.(width, height);
+    });
 
-  decoder.sizeChanged(({ width, height }) => {
-    screenWidth = width;
-    screenHeight = height;
-    canvas.width = width;
-    canvas.height = height;
-  });
+    ws.addEventListener('close', () => {
+      const wasClosed = closed;
+      cleanup();
+      if (!wasClosed) {
+        onDisconnected?.();
+      }
+    });
 
-  onStatus('Layar terhubung!');
+    onStatus('Layar terhubung.');
 
-  const controller = client.controller;
+    const controller = client.controller;
 
-  return {
-    client,
-    decoder,
-    rendererElement: canvas,
-    disconnect() {
-      try {
-        ws.close();
-      } catch {}
-    },
+    return {
+      client,
+      decoder,
+      rendererElement: canvas,
+      videoSize: () => ({ width: screenWidth, height: screenHeight }),
+      disconnect: cleanup,
     async sendTouch(action, x, y) {
       if (!controller) return;
       const motionAction =
@@ -267,4 +326,8 @@ export async function connectRemoteScreen(
       }
     },
   };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }

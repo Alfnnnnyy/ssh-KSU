@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MOD="$ROOT/module"
 DIST="$ROOT/dist"
 VERSION="$(grep '^version=' "$MOD/module.prop" | cut -d= -f2 | tr -d '\r\n')"
+[ -n "$VERSION" ] || { echo "ERROR: version missing in module/module.prop" >&2; exit 1; }
 OUT="$DIST/remotesh-${VERSION}-arm64.zip"
 
 mkdir -p "$DIST"

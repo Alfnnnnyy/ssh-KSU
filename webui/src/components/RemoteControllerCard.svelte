@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { connectRemoteScreen, type RemoteSession } from '../lib/scrcpyRemote';
+  import { onDestroy } from 'svelte';
+  import { remoteshApi } from '../lib/api';
+  import {
+    connectRemoteScreen,
+    mapClientPointToVideo,
+    type RemoteSession,
+  } from '../lib/scrcpyRemote';
 
   interface Props {
     busy: boolean;
@@ -10,22 +16,34 @@
   let targetIp = $state('');
   let connecting = $state(false);
   let statusText = $state('');
+  let errorText = $state('');
   let activeSession = $state<RemoteSession | null>(null);
   let screenContainer: HTMLDivElement | null = $state(null);
+  let videoWidth = $state(1080);
+  let videoHeight = $state(2400);
+  let activePointerId: number | null = null;
+
+  onDestroy(() => {
+    activeSession?.disconnect();
+    activeSession = null;
+  });
 
   async function handleConnect() {
     let raw = targetIp.trim();
-    // Auto-extract IP:PORT if user pasted a full command
     const match = raw.match(/(\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b)/);
     if (match) {
       raw = match[1];
       targetIp = raw;
     }
     if (!raw) {
-      statusText = 'Masukkan IP target (contoh: 100.x.y.z:5555 atau 127.0.0.1:5555)';
+      errorText = 'Masukkan IP target (contoh: 100.x.y.z:5555 atau 127.0.0.1:5555).';
+      statusText = '';
       return;
     }
-    statusText = 'Menyiapkan koneksi...';
+
+    connecting = true;
+    errorText = '';
+    statusText = 'Menyiapkan wsproxy...';
 
     try {
       if (activeSession) {
@@ -33,11 +51,31 @@
         activeSession = null;
       }
 
-      const session = await connectRemoteScreen(raw, (msg) => {
-        statusText = msg;
-      });
+      const wsproxy = await remoteshApi.ensureWsproxy(2246);
+      const session = await connectRemoteScreen(
+        raw,
+        wsproxy,
+        (msg) => {
+          statusText = msg;
+        },
+        (w, h) => {
+          videoWidth = w;
+          videoHeight = h;
+        },
+        () => {
+          activeSession = null;
+          activePointerId = null;
+          if (screenContainer) {
+            screenContainer.innerHTML = '';
+          }
+          statusText = 'Koneksi terputus.';
+        }
+      );
 
       activeSession = session;
+      const size = session.videoSize();
+      videoWidth = size.width;
+      videoHeight = size.height;
 
       if (screenContainer) {
         screenContainer.innerHTML = '';
@@ -49,7 +87,8 @@
         screenContainer.appendChild(canvas);
       }
     } catch (err) {
-      statusText = `Gagal: ${err instanceof Error ? err.message : String(err)}`;
+      errorText = err instanceof Error ? err.message : String(err);
+      statusText = '';
       if (activeSession) {
         activeSession.disconnect();
         activeSession = null;
@@ -64,9 +103,11 @@
       activeSession.disconnect();
       activeSession = null;
     }
+    activePointerId = null;
     if (screenContainer) {
       screenContainer.innerHTML = '';
     }
+    errorText = '';
     statusText = 'Koneksi diputus.';
   }
 
@@ -75,50 +116,57 @@
     e.preventDefault();
     e.stopPropagation();
 
-    if (action === 'move' && e.buttons === 0) {
-      return;
+    if (action === 'down') {
+      if (activePointerId !== null && activePointerId !== e.pointerId) return;
+      activePointerId = e.pointerId;
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {}
+    } else {
+      if (activePointerId !== e.pointerId) return;
+      if (action === 'move' && e.buttons === 0) return;
+      if (action === 'up') {
+        activePointerId = null;
+      }
     }
 
     const canvas = activeSession.rendererElement;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
+    const size = activeSession.videoSize();
+    const mapped = mapClientPointToVideo(
+      e.clientX,
+      e.clientY,
+      rect,
+      size.width,
+      size.height
+    );
+    if (!mapped) return;
 
-    const clientX = Math.min(Math.max(e.clientX, rect.left), rect.right);
-    const clientY = Math.min(Math.max(e.clientY, rect.top), rect.bottom);
-
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-
-    const x = (clientX - rect.left) * scaleX;
-    const y = (clientY - rect.top) * scaleY;
-
-    if (action === 'down') {
-      try {
-        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-      } catch {}
-    }
-    void activeSession.sendTouch(action, x, y);
+    void activeSession.sendTouch(action, mapped.x, mapped.y);
   }
 </script>
 
-<section class="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] p-3.5 flex flex-col gap-3">
+<section class="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-col gap-3">
   <div class="flex items-center justify-between gap-2">
     <div>
       <h2 class="m-0 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Kontrol Layar HP Lain (Remote Screen)</h2>
-      <p class="m-0 mt-0.5 text-xs text-[var(--muted)]">Lihat &amp; sentuh layar HP target langsung di WebUI ini</p>
+      <p class="m-0 mt-0.5 text-xs text-[var(--muted)]">Lihat dan sentuh layar HP target langsung di WebUI ini</p>
     </div>
     <span
-      class="rounded-full border px-2.5 py-0.5 text-xs font-bold font-mono whitespace-nowrap bg-[var(--surface)]"
-      style:border-color={activeSession ? 'var(--ok)' : 'var(--border)'}
-      style:color={activeSession ? 'var(--ok)' : 'var(--muted)'}
+      class="rounded border px-2 py-0.5 text-xs font-bold font-mono whitespace-nowrap"
+      style:border-color={activeSession ? 'var(--ok-bg)' : connecting ? 'var(--warn)' : 'var(--border-strong)'}
+      style:background-color={activeSession ? 'var(--ok-bg)' : 'var(--bg)'}
+      style:color={activeSession ? '#ffffff' : connecting ? 'var(--warn)' : 'var(--muted)'}
     >
-      {activeSession ? 'TERHUBUNG' : 'STANDBY'}
+      {activeSession ? 'TERHUBUNG' : connecting ? 'MENGHUBUNGKAN' : 'STANDBY'}
     </span>
   </div>
 
-  <div class="flex flex-col gap-1.5">
-    <div class="flex items-center justify-between text-xs text-[var(--muted)]">
-      <span>Alamat IP:Port HP Target:</span>
+  <div class="flex flex-col gap-2">
+    <div class="flex items-center justify-between gap-2">
+      <label for="remote-target-ip" class="text-xs font-semibold text-[var(--muted)]">
+        Alamat IP:Port HP Target
+      </label>
       {#if !activeSession}
         <button
           type="button"
@@ -127,7 +175,7 @@
             targetIp = '127.0.0.1:5555';
             void handleConnect();
           }}
-          class="text-[var(--accent)] underline"
+          class="min-h-11 rounded-lg px-2 text-xs font-semibold text-[var(--accent-text)] underline disabled:opacity-50"
         >
           Tes Layar HP Ini
         </button>
@@ -135,42 +183,47 @@
     </div>
     <div class="flex items-center gap-2">
       <input
+        id="remote-target-ip"
         type="text"
         bind:value={targetIp}
         disabled={connecting || activeSession !== null}
-        placeholder="contoh: 100.80.20.10:5555 atau 127.0.0.1:5555"
-        class="min-h-11 w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-3 font-mono text-[13px] text-[var(--fg)] disabled:opacity-60"
+        placeholder="100.80.20.10:5555 atau 127.0.0.1:5555"
+        class="min-h-11 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 font-mono text-[13px] text-[var(--fg)] disabled:opacity-60"
       />
       {#if !activeSession}
         <button
-        type="button"
-        disabled={busy || connecting || !targetIp.trim()}
-        onclick={handleConnect}
-        class="min-h-11 shrink-0 rounded-[10px] bg-[var(--accent)] px-3.5 text-sm font-semibold text-[var(--accent-fg)] disabled:opacity-50"
-      >
-        {connecting ? 'Konek...' : 'Konek Layar'}
-      </button>
-    {:else}
-      <button
-        type="button"
-        onclick={handleDisconnect}
-        class="min-h-11 shrink-0 rounded-[10px] bg-[var(--err)] px-3.5 text-sm font-semibold text-white"
-      >
-        Putus
-      </button>
-    {/if}
-  </div>
+          type="button"
+          disabled={busy || connecting || !targetIp.trim()}
+          onclick={handleConnect}
+          class="min-h-11 shrink-0 rounded-lg bg-[var(--accent)] px-3.5 text-sm font-semibold text-[var(--accent-fg)] disabled:opacity-50"
+        >
+          {connecting ? 'Konek...' : 'Konek Layar'}
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={handleDisconnect}
+          class="min-h-11 shrink-0 rounded-lg bg-[var(--err-bg)] px-3.5 text-sm font-semibold text-white"
+        >
+          Putus
+        </button>
+      {/if}
+    </div>
   </div>
 
-  {#if statusText}
+  {#if errorText}
+    <p role="alert" class="m-0 rounded-lg border border-[var(--err)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--err)]">
+      {errorText}
+    </p>
+  {:else if statusText}
     <p class="m-0 text-xs text-[var(--muted)]">{statusText}</p>
   {/if}
 
-  <!-- Screen area -->
   <div
     role="region"
     aria-label="Layar HP Target"
-    class="relative mx-auto w-full max-w-[360px] aspect-[9/19] rounded-[14px] border-2 border-[var(--border)] bg-black overflow-hidden flex flex-col justify-center items-center touch-none select-none"
+    class="relative mx-auto w-full max-w-[420px] max-h-[68dvh] rounded-xl border border-[var(--border-strong)] bg-black overflow-hidden flex flex-col justify-center items-center touch-none select-none"
+    style:aspect-ratio={`${videoWidth} / ${videoHeight}`}
     onpointerdown={(e) => handlePointer(e, 'down')}
     onpointermove={(e) => handlePointer(e, 'move')}
     onpointerup={(e) => handlePointer(e, 'up')}
@@ -180,43 +233,44 @@
 
     {#if !activeSession && !connecting}
       <div class="absolute inset-0 flex flex-col items-center justify-center p-4 text-center pointer-events-none">
-        <svg class="w-10 h-10 text-[var(--muted)] mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <rect x="5" y="2" width="14" height="20" rx="3" stroke-width="2"/>
-          <circle cx="12" cy="18" r="1" fill="currentColor"/>
-        </svg>
-        <span class="text-xs text-[var(--muted)]">Layar HP target akan muncul di sini setelah tersambung</span>
+        <span class="text-xs font-mono text-[var(--muted)]">
+          Layar HP target akan tampil di sini setelah tersambung.
+        </span>
+      </div>
+    {:else if connecting && !activeSession}
+      <div class="absolute inset-0 flex flex-col items-center justify-center p-4 text-center pointer-events-none">
+        <span class="text-xs font-mono text-white">Menyiapkan stream video...</span>
       </div>
     {/if}
   </div>
 
-  <!-- Navigation bar for remote device -->
   {#if activeSession}
-    <div class="grid grid-cols-4 gap-2 border-t border-[var(--border)] pt-2">
+    <div class="grid grid-cols-4 gap-2 border-t border-[var(--border)] pt-3">
       <button
         type="button"
         onclick={() => activeSession?.sendKey('back')}
-        class="min-h-11 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)] active:bg-[var(--surface)]"
+        class="min-h-11 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)]"
       >
-        ◀ Back
+        Back
       </button>
       <button
         type="button"
         onclick={() => activeSession?.sendKey('home')}
-        class="min-h-11 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)] active:bg-[var(--surface)]"
+        class="min-h-11 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)]"
       >
-        ● Home
+        Home
       </button>
       <button
         type="button"
         onclick={() => activeSession?.sendKey('recents')}
-        class="min-h-11 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)] active:bg-[var(--surface)]"
+        class="min-h-11 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--fg)]"
       >
-        ■ Menu
+        Recent
       </button>
       <button
         type="button"
         onclick={() => activeSession?.sendKey('power')}
-        class="min-h-11 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--err)] active:bg-[var(--surface)]"
+        class="min-h-11 rounded-lg border border-[var(--err)] bg-[var(--bg)] px-2 text-xs font-semibold text-[var(--err)]"
       >
         Power
       </button>

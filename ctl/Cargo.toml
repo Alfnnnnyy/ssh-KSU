@@ -1,8 +1,8 @@
 [package]
 name = "rmshctl"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
-description = "Mount-free Android KernelSU SSH + playit.gg + SuSFS controller (pure std)"
+description = "Mount-free Android SSH, playit.gg, Wireless ADB, and SuSFS controller (pure std)"
 
 [profile.release]
 opt-level = "z"

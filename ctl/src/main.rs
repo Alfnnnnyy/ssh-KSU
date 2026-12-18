@@ -46,6 +46,7 @@ struct Paths {
     shim: PathBuf,
     wsproxy_pid: PathBuf,
     wsproxy_log: PathBuf,
+    wsproxy_token: PathBuf,
 }
 
 impl Paths {
@@ -90,6 +91,7 @@ impl Paths {
             data,
             wsproxy_pid: state.join("wsproxy.pid"),
             wsproxy_log: state.join("wsproxy.log"),
+            wsproxy_token: state.join("wsproxy.token"),
             state,
             ce_root,
             secret,
@@ -157,6 +159,17 @@ fn init_config(paths: &Paths) {
 
 // --- process inspection via /proc (zero external pgrep) --------------------
 
+fn cmdline_is_wsproxy(cmdline: &[u8]) -> bool {
+    let mut parts = cmdline.split(|&b| b == 0).filter(|p| !p.is_empty());
+    let Some(argv0) = parts.next() else {
+        return false;
+    };
+    if !argv0.ends_with(b"rmshctl") {
+        return false;
+    }
+    parts.any(|arg| arg == b"wsproxy")
+}
+
 fn pid_is_wsproxy(pid: i32) -> bool {
     let my_pid = std::process::id() as i32;
     if pid <= 1 || pid == my_pid {
@@ -165,10 +178,15 @@ fn pid_is_wsproxy(pid: i32) -> bool {
     if unsafe { kill(pid, 0) } != 0 {
         return false;
     }
-    if let Ok(cmdline) = fs::read_to_string(format!("/proc/{pid}/cmdline")) {
-        return cmdline.contains("wsproxy");
+    if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+        return cmdline_is_wsproxy(&cmdline);
     }
     false
+}
+
+fn comm_matches(comm: &str, proc_name: &str) -> bool {
+    let expected: String = proc_name.chars().take(15).collect();
+    !expected.is_empty() && comm.trim() == expected
 }
 
 fn pid_alive_as(pid: i32, proc_name: &str) -> bool {
@@ -180,8 +198,7 @@ fn pid_alive_as(pid: i32, proc_name: &str) -> bool {
         return false;
     }
     if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
-        let c = comm.trim();
-        return !c.is_empty() && proc_name.starts_with(c);
+        return comm_matches(&comm, proc_name);
     }
     false
 }
@@ -201,9 +218,6 @@ fn find_proc_pid(pid_file: &Path, proc_name: &str) -> Option<i32> {
             }
         }
     }
-    if proc_name == "rmshctl" {
-        return None;
-    }
     let Ok(entries) = fs::read_dir("/proc") else {
         return None;
     };
@@ -211,8 +225,14 @@ fn find_proc_pid(pid_file: &Path, proc_name: &str) -> Option<i32> {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         let Ok(pid) = s.parse::<i32>() else { continue };
-        if pid != my_pid && pid_alive_as(pid, proc_name) {
-            return Some(pid);
+        if pid != my_pid {
+            if proc_name == "rmshctl" {
+                if pid_is_wsproxy(pid) {
+                    return Some(pid);
+                }
+            } else if pid_alive_as(pid, proc_name) {
+                return Some(pid);
+            }
         }
     }
     None
@@ -315,14 +335,16 @@ fn enforce_log_caps(paths: &Paths, cfg: &Config) {
     if !cfg.log_enabled {
         let _ = fs::remove_file(&paths.ssh_log);
         let _ = fs::remove_file(&paths.playit_log);
+        let _ = fs::remove_file(&paths.wsproxy_log);
         return;
     }
     trim_log(&paths.ssh_log, cfg.max_log_kb);
     trim_log(&paths.playit_log, cfg.max_log_kb);
+    trim_log(&paths.wsproxy_log, cfg.max_log_kb);
 }
 
 fn clear_logs(paths: &Paths) {
-    for p in [&paths.ssh_log, &paths.playit_log] {
+    for p in [&paths.ssh_log, &paths.playit_log, &paths.wsproxy_log] {
         if p.exists() {
             let _ = atomic_write_0600(p, b"");
         }
@@ -336,6 +358,7 @@ fn cleanup_runtime(paths: &Paths) {
     let _ = fs::remove_dir_all(&paths.shim);
     let _ = fs::remove_file(&paths.wsproxy_pid);
     let _ = fs::remove_file(&paths.wsproxy_log);
+    let _ = fs::remove_file(&paths.wsproxy_token);
 }
 
 // --- secrets & daemon lifecycle -------------------------------------------
@@ -373,9 +396,6 @@ fn ensure_hostkey(paths: &Paths) -> Result<(), String> {
 }
 
 fn prepare_authkeys_shim(paths: &Paths) -> Option<PathBuf> {
-    if !fs::metadata(&paths.authkeys).map(|m| m.len() > 0).unwrap_or(false) {
-        return None;
-    }
     if ensure_dir_0700(&paths.shim).is_ok() {
         if let Ok(cpath) = CString::new(paths.shim.to_string_lossy().as_bytes()) {
             unsafe { chown(cpath.as_ptr(), 0, 0) };
@@ -469,6 +489,10 @@ fn start_ssh(paths: &Paths, cfg: &Config) -> Result<(), String> {
         .env("DROPBEAR_PASSWD_FILE", &paths.passwd);
 
     if cfg.pubkey_auth {
+        ensure_secret_dir(paths)?;
+        if !paths.authkeys.exists() {
+            atomic_write_0600(&paths.authkeys, b"")?;
+        }
         if let Some(ak) = prepare_authkeys_shim(paths) {
             cmd.env("DROPBEAR_AUTHKEYS", ak);
         } else {
@@ -512,9 +536,6 @@ fn start_playit(paths: &Paths, cfg: &Config) -> Result<(), String> {
         .arg(&paths.playit_secret)
         .arg("--socket-path")
         .arg(&paths.playit_sock);
-    if cfg.log_enabled {
-        cmd.arg("--log-path").arg(&paths.playit_log);
-    }
 
     let pid = spawn_detached(&mut cmd, &paths.playit_log, cfg.log_enabled)?;
     let _ = atomic_write_0600(&paths.playit_pid, format!("{pid}\n").as_bytes());
@@ -527,22 +548,63 @@ fn start_playit(paths: &Paths, cfg: &Config) -> Result<(), String> {
     Err("playitd failed to start".to_string())
 }
 
-fn start_wsproxy(paths: &Paths, port: u16) -> Result<(), String> {
-    if find_proc_pid(&paths.wsproxy_pid, "rmshctl").is_some() {
-        return Ok(());
+fn generate_ws_token() -> String {
+    let mut buf = [0u8; 16];
+    let ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+        .is_ok();
+    if !ok {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let v = nanos ^ (pid << 64) ^ 0x9e37_79b9_7f4a_7c15;
+        buf = v.to_be_bytes();
+    }
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn ensure_wsproxy_token(paths: &Paths) -> Result<String, String> {
+    if let Ok(existing) = fs::read_to_string(&paths.wsproxy_token) {
+        let tok = existing.trim();
+        if tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(tok.to_string());
+        }
+    }
+    let tok = generate_ws_token();
+    atomic_write_0600(&paths.wsproxy_token, format!("{tok}\n").as_bytes())?;
+    Ok(tok)
+}
+
+fn wsproxy_tcp_ready(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+}
+
+fn start_wsproxy(paths: &Paths, cfg: &Config, port: u16) -> Result<String, String> {
+    let token = ensure_wsproxy_token(paths)?;
+    if find_proc_pid(&paths.wsproxy_pid, "rmshctl").is_some() && wsproxy_tcp_ready(port) {
+        return Ok(token);
     }
     let cur_exe = env::current_exe().unwrap_or_else(|_| paths.bin_dir.join("rmshctl"));
     let mut cmd = Command::new(&cur_exe);
-    cmd.arg("wsproxy").arg(port.to_string());
-    let pid = spawn_detached(&mut cmd, &paths.wsproxy_log, true)?;
+    cmd.arg("wsproxy")
+        .arg(port.to_string())
+        .env("RMSH_WS_TOKEN_FILE", &paths.wsproxy_token);
+    let pid = spawn_detached(&mut cmd, &paths.wsproxy_log, cfg.log_enabled)?;
     let _ = atomic_write_0600(&paths.wsproxy_pid, format!("{pid}\n").as_bytes());
-    for _ in 0..10 {
-        if find_proc_pid(&paths.wsproxy_pid, "rmshctl").is_some() {
-            return Ok(());
+    for _ in 0..15 {
+        if find_proc_pid(&paths.wsproxy_pid, "rmshctl").is_some() && wsproxy_tcp_ready(port) {
+            return Ok(token);
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
+    Err("wsproxy failed to start".to_string())
 }
 fn start_all(paths: &Paths, cfg: &Config) -> Result<(), String> {
     stop_all(paths);
@@ -552,7 +614,7 @@ fn start_all(paths: &Paths, cfg: &Config) -> Result<(), String> {
     }
     start_ssh(paths, cfg)?;
     let _ = start_playit(paths, cfg);
-    let _ = start_wsproxy(paths, 2246);
+    let _ = start_wsproxy(paths, cfg, 2246);
     if cfg.susfs_hide {
         let _ = apply_susfs(paths);
     }
@@ -635,14 +697,14 @@ fn hostkey_fingerprint(paths: &Paths) -> String {
 
 fn module_version(paths: &Paths) -> String {
     let Ok(text) = fs::read_to_string(paths.moddir.join("module.prop")) else {
-        return "v1.0.0".to_string();
+        return "v1.1.0".to_string();
     };
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("version=") {
             return v.trim().to_string();
         }
     }
-    "v1.0.0".to_string()
+    "v1.1.0".to_string()
 }
 fn adb_port() -> u16 {
     getprop("service.adb.tcp.port")
@@ -655,7 +717,7 @@ fn adb_is_running() -> bool {
 }
 
 fn set_adb_tcp(port: Option<u16>) -> Result<(), String> {
-    let p_str = port.map(|p| p.to_string()).unwrap_or_default();
+    let p_str = port.map(|p| p.to_string()).unwrap_or_else(|| "-1".to_string());
     let status = Command::new("setprop")
         .args(["service.adb.tcp.port", &p_str])
         .status()
@@ -665,13 +727,26 @@ fn set_adb_tcp(port: Option<u16>) -> Result<(), String> {
     }
     let _ = Command::new("stop").arg("adbd").status();
     let _ = Command::new("start").arg("adbd").status();
-    Ok(())
+    let want = port.is_some();
+    for _ in 0..15 {
+        if adb_is_running() == want {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("adbd did not reach target state".to_string())
 }
 
 fn append_adb_key(pubkey: &str) -> Result<(), String> {
     let key = pubkey.trim();
-    if key.is_empty() {
-        return Err("empty adb key".to_string());
+    if key.is_empty() || key.contains('\r') || key.contains('\n') {
+        return Err("invalid adb key".to_string());
+    }
+    let adb_dir = Path::new("/data/misc/adb");
+    fs::create_dir_all(adb_dir).map_err(|e| format!("mkdir {}: {e}", adb_dir.display()))?;
+    fs::set_permissions(adb_dir, fs::Permissions::from_mode(0o2750)).ok();
+    if let Ok(cdir) = CString::new("/data/misc/adb") {
+        unsafe { chown(cdir.as_ptr(), 1000, 2000) };
     }
     let p = Path::new("/data/misc/adb/adb_keys");
     let mut current = fs::read_to_string(p).unwrap_or_default();
@@ -686,6 +761,7 @@ fn append_adb_key(pubkey: &str) -> Result<(), String> {
         if let Ok(cpath) = CString::new("/data/misc/adb/adb_keys") {
             unsafe { chown(cpath.as_ptr(), 1000, 2000) };
         }
+        let _ = Command::new("restorecon").arg("/data/misc/adb/adb_keys").status();
     }
     Ok(())
 }
@@ -1048,6 +1124,12 @@ fn run(args: &[String]) -> Result<(), String> {
             out.push_str(key);
             out.push('\n');
             atomic_write_0600(&paths.authkeys, out.as_bytes())?;
+            if cfg.pubkey_auth
+                && !paths.shim.join("authorized_keys").exists()
+                && find_proc_pid(&paths.ssh_pid, SSH_PROC).is_some()
+            {
+                let _ = prepare_authkeys_shim(&paths);
+            }
             if cfg.susfs_hide {
                 let _ = apply_susfs(&paths);
             }
@@ -1165,15 +1247,19 @@ fn run(args: &[String]) -> Result<(), String> {
 
         "output-info" => {
             let shim_link = paths.shim.join("authorized_keys");
-            let rows: [(&str, &Path); 11] = [
+            let rows: [(&str, &Path); 15] = [
                 ("config", &paths.config),
                 ("ssh_log", &paths.ssh_log),
                 ("playit_log", &paths.playit_log),
+                ("wsproxy_log", &paths.wsproxy_log),
                 ("ssh_pid", &paths.ssh_pid),
                 ("playit_pid", &paths.playit_pid),
                 ("playit_sock", &paths.playit_sock),
+                ("wsproxy_pid", &paths.wsproxy_pid),
+                ("wsproxy_token", &paths.wsproxy_token),
                 ("hostkey", &paths.hostkey),
                 ("passwd_hash", &paths.passwd),
+                ("passwd_view", &paths.passwd_view),
                 ("authorized_keys", &paths.authkeys),
                 ("playit_secret", &paths.playit_secret),
                 ("authkeys_shim", &shim_link),
@@ -1196,6 +1282,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "purge-state" => {
             if find_proc_pid(&paths.ssh_pid, SSH_PROC).is_some()
                 || find_proc_pid(&paths.playit_pid, PLAYIT_PROC).is_some()
+                || find_proc_pid(&paths.wsproxy_pid, "rmshctl").is_some()
             {
                 return Err("stop ssh before purging runtime state".to_string());
             }
@@ -1207,7 +1294,11 @@ fn run(args: &[String]) -> Result<(), String> {
 
         "read-log" => {
             let which = args.get(1).map(|s| s.as_str()).unwrap_or("ssh");
-            let file = if which == "playit" { &paths.playit_log } else { &paths.ssh_log };
+            let file = match which {
+                "playit" => &paths.playit_log,
+                "wsproxy" => &paths.wsproxy_log,
+                _ => &paths.ssh_log,
+            };
             if let Ok(text) = fs::read_to_string(file) {
                 let lines: Vec<&str> = text.lines().collect();
                 let start = lines.len().saturating_sub(100);
@@ -1248,13 +1339,22 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "wsproxy" => {
             let port: u16 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2246);
-            ws_proxy::run_wsproxy(port)
+            let token_path = env::var_os("RMSH_WS_TOKEN_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.wsproxy_token.clone());
+            let token = fs::read_to_string(&token_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            ws_proxy::run_wsproxy(port, token)
         }
 
         "wsproxy-start" => {
             let port: u16 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2246);
-            start_wsproxy(&paths, port)?;
-            println!("ok");
+            let token = start_wsproxy(&paths, &cfg, port)?;
+            println!("wsproxy_running=1");
+            println!("wsproxy_port={port}");
+            println!("wsproxy_token={token}");
             Ok(())
         }
 
@@ -1263,6 +1363,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 stop_pid(wp);
             }
             let _ = fs::remove_file(&paths.wsproxy_pid);
+            let _ = fs::remove_file(&paths.wsproxy_token);
             println!("ok");
             Ok(())
         }
@@ -1279,5 +1380,33 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stdout(), "err: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_comm_matches_exact_not_prefix() {
+        assert!(comm_matches("dropbear\n", "dropbear"));
+        assert!(!comm_matches("drop\n", "dropbear"));
+        assert!(comm_matches("123456789012345\n", "12345678901234567890"));
+        assert!(!comm_matches("", "dropbear"));
+    }
+
+    #[test]
+    fn test_cmdline_is_wsproxy() {
+        assert!(cmdline_is_wsproxy(b"/data/adb/modules/remotesh/bin/arm64-v8a/rmshctl\0wsproxy\02246\0"));
+        assert!(!cmdline_is_wsproxy(b"/system/bin/sh\0-c\0echo wsproxy\0"));
+        assert!(!cmdline_is_wsproxy(b"/data/adb/modules/remotesh/bin/arm64-v8a/rmshctl\0status\0"));
+    }
+
+    #[test]
+    fn test_validate_pbkdf2_spec() {
+        let valid = "pbkdf2-sha256$600000$00112233445566778899aabbccddeeff$00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        assert!(validate_pbkdf2_spec(valid).is_ok());
+        assert!(validate_pbkdf2_spec("pbkdf2-sha256$100$0011$0011").is_err());
+        assert!(validate_pbkdf2_spec("invalid").is_err());
     }
 }

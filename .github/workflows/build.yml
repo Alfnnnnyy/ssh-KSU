@@ -45,6 +45,13 @@ jobs:
           ndk-version: r27c
           add-to-path: false
 
+      - name: Check shell script syntax
+        run: bash -n module/*.sh scripts/*.sh
+
+      - name: Run rmshctl host unit tests
+        working-directory: ctl
+        run: cargo test
+
       - name: Cross-compile rmshctl, Dropbear, and playit-agent
         env:
           NDK: ${{ steps.ndk.outputs.ndk-path }}

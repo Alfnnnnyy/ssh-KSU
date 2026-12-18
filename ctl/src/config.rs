@@ -212,3 +212,57 @@ pub fn atomic_write_0600(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_public_addr() {
+        assert!(valid_public_addr(""));
+        assert!(valid_public_addr("example.com:22"));
+        assert!(valid_public_addr("147.185.221.16:25565"));
+        assert!(valid_public_addr("my_host-1.local:65535"));
+        assert!(!valid_public_addr("example.com"));
+        assert!(!valid_public_addr(":22"));
+        assert!(!valid_public_addr("example.com:0"));
+        assert!(!valid_public_addr("example.com:65536"));
+        assert!(!valid_public_addr("bad host:22"));
+    }
+
+    #[test]
+    fn test_config_serialize_load_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.autostart = true;
+        cfg.local_port = 2223;
+        cfg.listen_lan = true;
+        cfg.enable_playit = false;
+        cfg.public_addr = "test.playit.gg:12345".to_string();
+        cfg.password_auth = false;
+        cfg.pubkey_auth = true;
+        cfg.max_auth_tries = 5;
+        cfg.hide_ident = false;
+        cfg.log_enabled = false;
+        cfg.max_log_kb = 512;
+        cfg.susfs_hide = false;
+
+        let dir = std::env::temp_dir().join(format!("rmshctl_cfg_test_{}", std::process::id()));
+        let path = dir.join("config");
+        atomic_write_0600(&path, cfg.serialize().as_bytes()).unwrap();
+        let loaded = Config::load(&path);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.autostart, cfg.autostart);
+        assert_eq!(loaded.local_port, cfg.local_port);
+        assert_eq!(loaded.listen_lan, cfg.listen_lan);
+        assert_eq!(loaded.enable_playit, cfg.enable_playit);
+        assert_eq!(loaded.public_addr, cfg.public_addr);
+        assert_eq!(loaded.password_auth, cfg.password_auth);
+        assert_eq!(loaded.pubkey_auth, cfg.pubkey_auth);
+        assert_eq!(loaded.max_auth_tries, cfg.max_auth_tries);
+        assert_eq!(loaded.hide_ident, cfg.hide_ident);
+        assert_eq!(loaded.log_enabled, cfg.log_enabled);
+        assert_eq!(loaded.max_log_kb, cfg.max_log_kb);
+        assert_eq!(loaded.susfs_hide, cfg.susfs_hide);
+    }
+}

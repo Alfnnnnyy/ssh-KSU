@@ -1,6 +1,6 @@
 id=remotesh
-name=RemoteSH (Dropbear + playit.gg)
-version=v1.0.8
-versionCode=10008
+name=RemoteSH: SSH, Tunnel & Screen
+version=v1.1.0
+versionCode=10100
 author=RemoteSH
-description=Mount-free root SSH server (Dropbear PBKDF2 + playit.gg tunnel) for KernelSU/APatch/Magisk with WebUI, output file control, and SuSFS auto-hide.
+description=Mount-free arm64 root SSH server (Dropbear PBKDF2), playit.gg remote tunnel, and scrcpy/Wireless ADB screen control with WebUI, strict file bounds, and SuSFS auto-hide.

@@ -5,6 +5,7 @@ import type {
   ConfigUpdate,
   KeyEntry,
   ModuleStatus,
+  WsproxyInfo,
 } from './types';
 
 const CTL_BIN = '/data/adb/modules/remotesh/bin/arm64-v8a/rmshctl';
@@ -90,8 +91,9 @@ function parseStatus(raw: string): ModuleStatus {
     playitBinOk: m.playit_bin_ok === '1',
     hostkeyFp: m.hostkey_fp || '',
     adbRunning: m.adb_running === '1',
-    adbPort: Number(m.adb_port) || 5555,
-    version: m.version || 'v1.0.0',
+    adbPort: Number(m.adb_port) || 0,
+    wsproxyRunning: m.wsproxy_running === '1',
+    version: m.version || 'v1.1.0',
   };
 }
 
@@ -106,6 +108,10 @@ export const remoteshApi = {
 
   async stop(): Promise<ModuleStatus> {
     return parseStatus(await runApi('stop'));
+  },
+
+  async restart(): Promise<ModuleStatus> {
+    return parseStatus(await runApi('restart'));
   },
 
   async check(): Promise<CheckResult> {
@@ -132,8 +138,6 @@ export const remoteshApi = {
       `PUBKEY_AUTH=${cfg.pubkeyAuth ? '1' : '0'}`,
       `LOG_ENABLED=${cfg.logEnabled ? '1' : '0'}`,
       `SUSFS_HIDE=${cfg.susfsHide ? '1' : '0'}`,
-      'HIDE_IDENT=1',
-      'MAX_AUTH_TRIES=3',
     ].join('\n');
     await runApi('set-config', '', payload);
   },
@@ -189,7 +193,7 @@ export const remoteshApi = {
   async clearLogs(): Promise<void> {
     await runApi('clear-logs');
   },
-  async readLog(which: 'ssh' | 'playit'): Promise<string> {
+  async readLog(which: 'ssh' | 'playit' | 'wsproxy'): Promise<string> {
     const raw = await runApi('read-log', which);
     return fromBase64(raw.trim());
   },
@@ -204,5 +208,17 @@ export const remoteshApi = {
 
   async addAdbKey(key: string): Promise<void> {
     await runApi('adb-add-key', '', key.trim());
+  },
+
+  async ensureWsproxy(port = 2246): Promise<WsproxyInfo> {
+    const m = parseKV(await runApi('wsproxy-start', String(port)));
+    const token = m.wsproxy_token || '';
+    if (!token) {
+      throw new Error('wsproxy tidak mengembalikan token autentikasi.');
+    }
+    return {
+      port: Number(m.wsproxy_port) || port,
+      token,
+    };
   },
 };
